@@ -84,6 +84,13 @@ changes, so plan those changes for a reconnect window.
    `deploy/frp-manager-firewall-sync.conf` in `/etc/tmpfiles.d` and apply
    it with `systemd-tmpfiles --create frp-manager-firewall-sync.conf`.
    This creates the shared lock after a reboot, before any tunnel changes.
+   Verify the service identity can traverse the private state directory
+   with its capability set empty. On LXC installations where
+   `/var/lib/frp-manager` is owned by `frpmanager-svc` with mode `0700`,
+   back up that directory's ACL with `getfacl -p`, then grant only search
+   permission for UID 0 with `setfacl -m u:root:--x /var/lib/frp-manager`.
+   Confirm the worker history database remains root-owned and mode `0600`,
+   and the group and other ACL entries still grant no access.
    Publish root-owned
    `/etc/frp-manager/firewall-coordinator.json` mode `0600`:
 
@@ -117,7 +124,8 @@ families' persistent and live rules, and the ownership history before
 deciding any follow-up. Preserve the pending marker and the audit. Do not
 retry the same operation or restore entire UFW tables during an incident.
 Restore the previous application files and permissions only after the
-receiver and timer are stopped. Keep the policy disabled. Removing the
+receiver and timer are stopped. If the search ACL was added, restore the
+saved directory ACL with `setfacl --restore`. Keep the policy disabled. Removing the
 dedicated receiver grant and key revokes the coordinator independently.
 Existing managed allowances remain in place on an emergency stop.
 
