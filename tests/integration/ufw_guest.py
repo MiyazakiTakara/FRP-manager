@@ -117,7 +117,7 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM if p == 'tcp' else socket.
         if p == 'udp':
             sock.send(b'ufw-guest')
             assert sock.recv(32) == b'ufw-guest'
-    except TimeoutError:
+    except (TimeoutError, ConnectionRefusedError):
         sys.exit(2)
 """
         result = subprocess.run(

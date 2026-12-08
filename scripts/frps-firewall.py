@@ -12,6 +12,8 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
+import time
 import tomllib
 import uuid
 from datetime import datetime, timezone
@@ -436,9 +438,9 @@ def valid_digest(value):
 def retirement_policy():
     value = json.loads(read_root_file(RETIRE_POLICY, 4096, private=True), object_pairs_hook=unique_object)
     fields = {"version", "apply_enabled", "ipv6", "tunnel", "protocol", "port", "owner",
-              "baseline_version", "baseline_sha256"}
+              "baseline_version", "baseline_sha256", "approval", "issued_at", "expires_at"}
     if (type(value) is not dict or set(value) != fields
-            or type(value["version"]) is not int or value["version"] != 1
+            or type(value["version"]) is not int or value["version"] != 2
             or type(value["apply_enabled"]) is not bool or type(value["ipv6"]) is not bool
             or type(value["tunnel"]) is not str
             or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value["tunnel"]) is None
@@ -446,20 +448,125 @@ def retirement_policy():
             or type(value["owner"]) is not str
             or re.fullmatch(TAG + r"[a-f0-9]{32}", value["owner"]) is None
             or type(value["baseline_version"]) is not int or value["baseline_version"] < 1
-            or not valid_digest(value["baseline_sha256"])):
-        raise Refused("Invalid retirement policy")
+            or not valid_digest(value["baseline_sha256"])
+            or type(value["approval"]) is not str
+            or re.fullmatch(r"[a-f0-9]{32}", value["approval"]) is None
+            or type(value["issued_at"]) is not int or type(value["expires_at"]) is not int
+            or not 0 < value["expires_at"] - value["issued_at"] <= 600):
+        raise Refused("Invalid retirement policy; a version 2 time-bounded approval is required")
     return value
+
+
+def retirement_active(policy, now=None):
+    if now is None:
+        now = int(time.time())
+    return policy["apply_enabled"] and policy["issued_at"] <= now < policy["expires_at"]
+
+
+def expire_retirement(audit):
+    try:
+        policy = retirement_policy()
+    except FileNotFoundError:
+        return {"configured": False}, False
+    if policy["apply_enabled"] and int(time.time()) >= policy["expires_at"]:
+        policy["apply_enabled"] = False
+        with tempfile.NamedTemporaryFile(mode="w", dir=RETIRE_POLICY.parent, delete=False) as handle:
+            staged = Path(handle.name)
+            durable_write(handle, json.dumps(policy, separators=(",", ":")))
+        try:
+            os.replace(staged, RETIRE_POLICY)
+        finally:
+            staged.unlink(missing_ok=True)
+        fd = os.open(RETIRE_POLICY.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        audit("retirement_expired", approval=policy["approval"], owner=policy["owner"])
+    return {"configured": True, "apply_enabled": policy["apply_enabled"],
+            "approval_active": retirement_active(policy)}, False
+
+
+def retirement_result():
+    policy = retirement_policy()
+    rows = (json.loads(line) for line in read_root_file(STATE / "audit.jsonl", 2**20, private=True).splitlines())
+    events = [row for row in rows if row.get("approval") == policy["approval"]
+              and row.get("owner") == policy["owner"]]
+    pending = os.path.lexists(STATE / "pending.json")
+    result = "uncertain" if pending else "waiting"
+    terminal = [row for row in events if row.get("event") in {
+        "retired", "retirement_rolled_back", "retirement_rollback_failed", "retirement_delete_intent",
+    }]
+    if terminal and not pending:
+        result = {"retired": "retired", "retirement_rolled_back": "rolled_back"}.get(
+            terminal[-1]["event"], "uncertain")
+    return {"outcome": result, "pending": pending, "approval": policy["approval"],
+            "plan": terminal[-1].get("plan") if terminal else None,
+            "approval_active": retirement_active(policy)}
+
+
+def kernel_retirement_snapshot(run, endpoint, ipv6):
+    protocol, port = endpoint
+    result, target = [], []
+    commands = [("/usr/sbin/iptables-save", "ufw-user-input")]
+    if ipv6:
+        commands.append(("/usr/sbin/ip6tables-save", "ufw6-user-input"))
+    for binary, chain in commands:
+        chains = {}
+        for line in run(binary, "-t", "filter").splitlines():
+            if line.startswith(":"):
+                normalized = re.sub(r"^(:[^[]*)\[[0-9]+:[0-9]+\]$", r"\1[0:0]", line)
+                name = line[1:].split()[0]
+                if name in chains:
+                    raise Refused("Duplicate live firewall chain")
+                chains[name] = [normalized]
+            elif line.startswith("-A "):
+                name = line.split()[1]
+                if name not in chains:
+                    raise Refused("Live firewall rule has no chain")
+                chains[name].append(line)
+            elif not line.startswith("#") and line not in ("*filter", "COMMIT"):
+                raise Refused("Unrecognized live firewall rule output")
+        if chain not in chains:
+            raise Refused("Live UFW input chain unavailable")
+        # Reloads may reorder independent chains. Order within each chain remains significant.
+        result.append([line for name in sorted(chains) for line in chains[name]])
+        target.append(f"-A {chain} -p {protocol} -m {protocol} --dport {port} -j ACCEPT")
+    return result, target
+
+
+def check_ufw_rate_limit_baseline(kernel, ipv6):
+    # UFW reloads both families when deleting. Refuse a known divergence
+    # between persisted and live generated chains before a reload can repair it.
+    families = [("ufw", "user.rules", "icmp-port-unreachable")]
+    if ipv6:
+        families.append(("ufw6", "user6.rules", "icmp6-port-unreachable"))
+    for live, (prefix, filename, reject_type) in zip(kernel, families):
+        persisted = read_root_file(Path("/etc/ufw") / filename, 2**20).decode().splitlines()
+        for suffix, target in (("user-limit", "REJECT"), ("user-limit-accept", "ACCEPT")):
+            rule = f"-A {prefix}-{suffix} -j {target}"
+            rendered = rule + f" --reject-with {reject_type}" if target == "REJECT" else rule
+            exists = rule in persisted or rendered in persisted
+            if exists != (rendered in live or rule in live):
+                raise Refused("Persisted UFW rate-limit footer differs from live filter; review before retirement")
 
 
 def validate_receipt(policy, receipt):
     expected = {key: policy[key] for key in ("tunnel", "protocol", "port", "baseline_version", "baseline_sha256")}
-    if (type(receipt) is not dict or set(receipt) != set(expected) | {"delete_version", "delete_sha256"}
+    now = int(time.time())
+    if (type(receipt) is not dict or set(receipt) != set(expected) | {
+                "delete_version", "delete_sha256", "deleted_at", "verified_at",
+            }
             or any(receipt[key] != value or type(receipt[key]) is not type(value)
                    for key, value in expected.items())
             or type(receipt["delete_version"]) is not int
             or receipt["delete_version"] != policy["baseline_version"] + 1
             or not valid_digest(receipt["delete_sha256"])
-            or receipt["delete_sha256"] == policy["baseline_sha256"]):
+            or receipt["delete_sha256"] == policy["baseline_sha256"]
+            or type(receipt["deleted_at"]) is not int or type(receipt["verified_at"]) is not int
+            or not policy["issued_at"] <= receipt["deleted_at"] < policy["expires_at"]
+            or not receipt["deleted_at"] <= receipt["verified_at"] <= now + 5
+            or receipt["verified_at"] < now - 30):
         raise Refused("Deletion receipt differs from the approved FRPC change")
 
 
@@ -514,31 +621,39 @@ def retire(run, mode, approved, receipt, transaction, audit, pending):
             or any(any(family(later) == family(original[i]) for later in original[i + 1:])
                    for i in owned)):
         raise Refused("Managed rules are not last in their families; safe rollback cannot be guaranteed")
+    kernel, exact = kernel_retirement_snapshot(run, endpoint, ipv6)
+    check_ufw_rate_limit_baseline(kernel, ipv6)
+    if any(rows.count(rule) != 1 for rows, rule in zip(kernel, exact)):
+        raise Refused("Both managed live allowances must match the UFW configuration")
+    kernel_remaining = [[row for row in rows if row != rule] for rows, rule in zip(kernel, exact)]
     pid, listeners = listener_states(run, [endpoint])
     args = ("delete", "allow", "in", port, "comment", comment)
     run(UFW, "--dry-run", *args)
     if receipt is not None:
         validate_receipt(policy, receipt)
-    ready = receipt is not None and listeners[endpoint] == "absent"
+    active = retirement_active(policy)
+    ready = active and receipt is not None and listeners[endpoint] == "absent"
     digest = hashlib.sha256(json.dumps(
-        [policy, observed, receipt, original, constraints, pid], separators=(",", ":"), sort_keys=True
+        [policy, observed, receipt, original, kernel, constraints, pid], separators=(",", ":"), sort_keys=True
     ).encode()).hexdigest() if ready else None
-    outcome = {"ready": ready, "apply_enabled": policy["apply_enabled"], "plan": digest,
+    outcome = {"ready": ready, "apply_enabled": policy["apply_enabled"], "approval_active": active,
+               "approval": policy["approval"], "expires_at": policy["expires_at"], "plan": digest,
                "retire": port, "owner": owner, "listener": listeners[endpoint]}
-    audit("retirement_preflight", plan=digest, port=port, owner=owner, ready=ready)
+    audit("retirement_preflight", plan=digest, port=port, owner=owner, ready=ready,
+          approval=policy["approval"])
     if mode == "retire-dry-run":
         return outcome, False
     if not ready or not policy["apply_enabled"] or approved != digest:
         raise Refused("Retirement gate closed, listener still present, or approved plan is stale")
 
     def confirm():
-        if (retirement_policy() != policy or load_policy() != observed
+        if (not retirement_active(policy) or retirement_policy() != policy or load_policy() != observed
                 or frps_constraints(read_root_file(FRPS, 65536)) != constraints
                 or listener_states(run, [endpoint]) != (pid, {endpoint: "absent"})):
             raise Refused("Retirement policy, FRPS configuration, or listener changed")
 
     confirm()
-    if snapshot() != original:
+    if snapshot() != original or kernel_retirement_snapshot(run, endpoint, ipv6)[0] != kernel:
         raise Refused("UFW changed before retirement")
     with pending.open("x") as handle:
         durable_write(handle, json.dumps({"transaction": transaction, "plan": digest,
@@ -546,28 +661,36 @@ def retire(run, mode, approved, receipt, transaction, audit, pending):
     fsync_state()
     try:
         audit("retirement_delete_intent", port=port, owner=owner, comment=comment,
-              receipt=receipt, plan=digest)
+              receipt=receipt, plan=digest, approval=policy["approval"])
+        validate_receipt(policy, receipt)
+        if not retirement_active(policy):
+            raise Refused("Retirement approval expired before deletion")
         run(UFW, *args)
-        if snapshot() != remaining:
+        if (snapshot() != remaining
+                or kernel_retirement_snapshot(run, endpoint, ipv6)[0] != kernel_remaining):
             raise Refused("UFW did not remove exactly the managed entries")
         confirm()
-        audit("retired", port=port, owner=owner, plan=digest)
+        audit("retired", port=port, owner=owner, plan=digest, approval=policy["approval"])
     except (ValueError, OSError, KeyboardInterrupt) as error:
         try:
             current, _ = checked_snapshot(snapshot, remaining, [endpoint], owner)
-            if current != original:
+            live, _ = kernel_retirement_snapshot(run, endpoint, ipv6)
+            if any(rows != before and rows != removed
+                   for rows, before, removed in zip(live, kernel, kernel_remaining)):
+                raise Refused("Unrelated live firewall rules changed")
+            if current != original or live != kernel:
                 audit("retirement_restore_intent", port=port, owner=owner, comment=comment)
                 if snapshot() != current:
                     raise Refused("UFW changed before restoration")
                 # The same exact comment preserves an existing family after a partial deletion.
                 run(UFW, "allow", "in", port, "comment", comment)
-                if snapshot() != original:
+                if snapshot() != original or kernel_retirement_snapshot(run, endpoint, ipv6)[0] != kernel:
                     raise Refused("Restoration did not match the baseline")
-            audit("retirement_rolled_back", port=port, owner=owner)
+            audit("retirement_rolled_back", port=port, owner=owner, plan=digest, approval=policy["approval"])
             pending.unlink()
             fsync_state()
         except (ValueError, OSError, KeyboardInterrupt) as rollback_error:
-            audit("retirement_rollback_failed", port=port, owner=owner)
+            audit("retirement_rollback_failed", port=port, owner=owner, plan=digest, approval=policy["approval"])
             raise Refused("Retirement rollback incomplete; manual review required") from rollback_error
         raise Refused("Retirement failed and managed entries were restored") from error
     pending.unlink()
@@ -590,8 +713,12 @@ def administer(mode, approved, run, receipt=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
+            if mode == "retire-expire":
+                return {"deferred": True}, False
             raise Refused("Another firewall review or apply is in progress") from exc
         try:
+            if mode == "retire-expire":
+                return expire_retirement(audit)
             audit("started")
             if pending.exists() or pending.is_symlink():
                 raise Refused("A previous transaction requires manual review")
@@ -645,6 +772,8 @@ def main():
     mode.add_argument("--apply", metavar="PLAN_SHA256")
     mode.add_argument("--retire-dry-run", action="store_true")
     mode.add_argument("--retire-apply", metavar="PLAN_SHA256")
+    mode.add_argument("--retire-result", action="store_true")
+    mode.add_argument("--retire-expire", action="store_true")
     args = parser.parse_args()
     approved = args.retire_apply if args.retire_apply is not None else args.apply
     if approved is not None and not valid_digest(approved):
@@ -656,6 +785,10 @@ def main():
         if args.status:
             policy = load_policy()
             data, failed = report(policy, firewall_snapshot(execute, policy.ipv6)), False
+        elif args.retire_result:
+            data, failed = retirement_result(), False
+        elif args.retire_expire:
+            data, failed = administer("retire-expire", None, execute)
         elif args.retire_dry_run or args.retire_apply is not None:
             raw = b"" if sys.stdin.isatty() else sys.stdin.buffer.read(4097)
             if len(raw) > 4096:

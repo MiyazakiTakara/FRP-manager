@@ -2,6 +2,7 @@
 """Watch one approved panel deletion and retire its owned UFW rule on OVH."""
 import argparse
 from contextlib import closing
+from datetime import datetime
 import fcntl
 import hashlib
 import json
@@ -22,6 +23,13 @@ STATE = Path("/var/lib/frp-manager")
 FRPC = Path("/etc/frp/frpc.toml")
 LOCK = Path("/run/lock/frp-manager-tunnel.lock")
 REMOTE = "/usr/local/sbin/frp-manager-firewall"
+INSPECTOR = "/usr/local/sbin/frp-manager-retirement-watch"
+CONFIG = Path("/etc/frp-manager-retirement/watch.json")
+WATCH_STATE = Path("/var/lib/frp-manager-retirement-watch")
+
+
+class TransportError(ValueError):
+    """Retryable only before a retirement has been dispatched."""
 
 
 def root_bytes(path, limit, forbidden=0o022):
@@ -84,6 +92,8 @@ def change_evidence(db, live, baseline=None):
         "tunnel": NAME, "protocol": ENDPOINT[0], "port": ENDPOINT[1],
         "baseline_version": baseline[0], "baseline_sha256": baseline[1],
         "delete_version": latest[0], "delete_sha256": latest[3],
+        "deleted_at": int(datetime.fromisoformat(event[4]).timestamp()),
+        "verified_at": int(time.time()),
     }
 
 
@@ -117,68 +127,122 @@ def inspect(baseline):
 
 
 def ssh(target, identity, pinned, command, payload=b""):
-    result = subprocess.run(
-        ["ssh", "-F", "/dev/null", "-i", identity, "-o", "IdentitiesOnly=yes",
-         "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
-         "-o", "UserKnownHostsFile=" + pinned, "-o", "ConnectTimeout=6", "--", target, shlex.join(command)],
-        input=payload, capture_output=True, timeout=30, check=False,
-    )
+    try:
+        result = subprocess.run(
+            ["ssh", "-F", "/dev/null", "-i", identity, "-o", "IdentitiesOnly=yes",
+             "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "HostKeyAlgorithms=ssh-ed25519",
+             "-o", "UserKnownHostsFile=" + pinned, "-o", "ConnectTimeout=6", "--", target, shlex.join(command)],
+            input=payload, capture_output=True, timeout=30, check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TransportError("SSH timed out") from exc
+    if result.returncode == 255:
+        raise TransportError("SSH connection unavailable")
     if result.returncode or len(result.stdout) > 16384:
-        raise ValueError(f"{target}: SSH command refused or failed (exit {result.returncode})")
+        raise ValueError(f"Remote administrator command failed (exit {result.returncode})")
     parsed = json.loads(result.stdout)
     if type(parsed) is not dict:
         raise ValueError("Invalid response from remote administrator command")
     return parsed
 
 
-def watch(args):
-    script = Path(__file__).read_bytes()
+def watch_config(path):
+    value = json.loads(root_bytes(path, 8192))
+    names = {"lxc", "lxc_key", "ovh", "ovh_key", "known_hosts", "owner",
+             "baseline_sha256", "baseline_version", "approval", "expires_at"}
+    if (type(value) is not dict or set(value) != names
+            or any(type(value[k]) is not str or not value[k] for k in names - {"baseline_version", "expires_at"})
+            or type(value["baseline_version"]) is not int or value["baseline_version"] < 1
+            or type(value["expires_at"]) is not int
+            or re.fullmatch(r"[a-f0-9]{64}", value["baseline_sha256"]) is None
+            or re.fullmatch(r"[a-f0-9]{32}", value["approval"]) is None
+            or re.fullmatch(r"frp-manager-sync-[a-f0-9]{32}", value["owner"]) is None):
+        raise ValueError("Invalid supervised watcher configuration")
+    return value
 
-    def lxc(*baseline):
-        return ssh(args.lxc, args.lxc_key, args.known_hosts,
-                   ["/usr/bin/python3", "-", "inspect", *baseline], script)
+
+def record_intent(state, approval, digest):
+    path = state / (approval + ".intent")
+    with path.open("x") as handle:
+        handle.write(digest + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def watch(config, state=WATCH_STATE):
+    approval = config["approval"]
+    expires = config["expires_at"]
+
+    def lxc():
+        return ssh(config["lxc"], config["lxc_key"], config["known_hosts"],
+                   [INSPECTOR, "inspect", str(config["baseline_version"]), config["baseline_sha256"]])
 
     def ovh(flag, receipt=None, digest=None):
         command = ["sudo", "-n", REMOTE, flag]
         if digest:
             command.append(digest)
         payload = json.dumps(receipt).encode() if receipt else b""
-        return ssh(args.ovh, args.ovh_key, args.known_hosts, command, payload)
+        return ssh(config["ovh"], config["ovh_key"], config["known_hosts"], command, payload)
 
-    baseline = (str(args.baseline_version), args.baseline_sha256)
-    if lxc(*baseline) != {"waiting": True} or lxc() != {
-        "baseline_version": args.baseline_version, "baseline_sha256": args.baseline_sha256
-    }:
-        raise ValueError("FRPC baseline changed before the watcher was armed")
-    plan = ovh("--retire-dry-run")
-    if (plan.get("retire") != "20099/tcp" or plan.get("owner") != args.owner
-            or plan.get("apply_enabled") is not True or plan.get("listener") != "frps"
-            or plan.get("ready") is not False):
-        raise ValueError("OVH policy, listener, or owner differs from the approved pilot")
-    print("ARMED: waiting for the approved panel deletion", flush=True)
-    deadline = time.monotonic() + args.timeout
-    while time.monotonic() < deadline:
-        receipt = lxc(*baseline)
-        if receipt != {"waiting": True}:
-            plan = ovh("--retire-dry-run", receipt)
-            if (plan.get("retire") != "20099/tcp" or plan.get("owner") != args.owner
-                    or plan.get("apply_enabled") is not True or plan.get("listener") == "conflict"):
-                raise ValueError("OVH scope or listener changed")
-            if plan.get("ready") is True:
+    def verify_plan(plan):
+        if (plan.get("retire") != "20099/tcp" or plan.get("owner") != config["owner"]
+                or plan.get("approval") != approval or plan.get("expires_at") != expires):
+            raise ValueError("OVH returned a different scope or approval")
+
+    intent = state / (approval + ".intent")
+    if intent.exists():
+        digest = intent.read_text().strip()
+        try:
+            result = ovh("--retire-result")
+        except TransportError as exc:
+            raise ValueError("Retirement dispatch is recorded; OVH outcome unavailable; no replay") from exc
+        if (result.get("approval") == approval and result.get("plan") == digest
+                and result.get("outcome") == "retired" and result.get("pending") is False):
+            return {"outcome": "retired", "recovered": True, "plan": digest, "approval": approval}
+        raise ValueError("Retirement dispatch is recorded; inspect OVH audit and pending state; no replay")
+
+    armed = False
+    while int(time.time()) < expires:
+        try:
+            receipt = lxc()
+            plan = ovh("--retire-dry-run", receipt if receipt != {"waiting": True} else None)
+            verify_plan(plan)
+            if plan.get("approval_active") is not True:
+                return {"outcome": "closed", "approval": approval}
+            if plan.get("listener") == "conflict":
+                raise ValueError("A different process is using the approved port")
+            if not armed:
+                print("ARMED: supervised watcher verified the approved scope", flush=True)
+                armed = True
+            if receipt != {"waiting": True} and plan.get("ready") is True:
                 digest = plan.get("plan")
                 if type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None:
                     raise ValueError("Missing or invalid retirement plan hash")
-                if lxc(*baseline) != receipt or time.monotonic() >= deadline:
-                    raise ValueError("FRPC evidence or approved window changed before apply")
-                print(f"Approved one-port retirement plan {digest}", flush=True)
-                # A failed or interrupted apply is never automatically retried.
-                result = ovh("--retire-apply", receipt, digest)
-                if (result.get("retired") is not True or result.get("plan") != digest
-                        or result.get("owner") != args.owner or result.get("retire") != "20099/tcp"):
-                    raise ValueError("Retirement outcome uncertain; inspect the OVH audit and pending marker")
+                latest = lxc()
+                if any(latest.get(k) != v for k, v in receipt.items() if k != "verified_at"):
+                    raise ValueError("FRPC deletion evidence changed before apply")
+                if int(time.time()) >= expires:
+                    break
+                record_intent(state, approval, digest)
+                print(f"Dispatching approved retirement plan {digest}", flush=True)
+                # The durable intent makes all failures in or after dispatch non-replayable.
+                try:
+                    result = ovh("--retire-apply", receipt, digest)
+                except (TransportError, ValueError, OSError) as exc:
+                    raise ValueError("Retirement outcome uncertain; inspect OVH audit; no replay") from exc
+                verify_plan(result)
+                if result.get("retired") is not True or result.get("plan") != digest:
+                    raise ValueError("Retirement outcome uncertain; inspect OVH audit; no replay")
                 return result
+        except TransportError:
+            print("SSH unavailable before dispatch; no firewall action", file=sys.stderr, flush=True)
         time.sleep(3)
-    raise ValueError("Retirement window expired without a confirmed deletion")
+    return {"outcome": "expired", "approval": approval}
 
 
 def main():
@@ -187,10 +251,7 @@ def main():
     local = sub.add_parser("inspect")
     local.add_argument("baseline", nargs="*")
     remote = sub.add_parser("watch")
-    for option in ("lxc", "lxc-key", "ovh", "ovh-key", "known-hosts", "owner", "baseline-sha256"):
-        remote.add_argument("--" + option, required=True)
-    remote.add_argument("--baseline-version", type=int, required=True)
-    remote.add_argument("--timeout", type=int, default=180, choices=range(30, 601), metavar="30–600")
+    remote.add_argument("--config", type=Path, default=CONFIG)
     args = parser.parse_args()
     try:
         if args.action == "inspect":
@@ -199,7 +260,7 @@ def main():
             baseline = (int(args.baseline[0]), args.baseline[1]) if args.baseline else None
             result = inspect(baseline)
         else:
-            result = watch(args)
+            result = watch(watch_config(args.config))
         print(json.dumps(result, separators=(",", ":")))
     except (OSError, ValueError, sqlite3.Error, subprocess.TimeoutExpired) as exc:
         # Format through fixed diagnostics in the remote mode to avoid leaking config data.
@@ -207,7 +268,7 @@ def main():
             print("FRPC evidence check failed; review locally", file=sys.stderr)
         else:
             print(f"Watch stopped: {exc}", file=sys.stderr)
-        return 1
+        return 1 if args.action == "inspect" else 78
     return 0
 
 

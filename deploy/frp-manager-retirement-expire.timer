@@ -1,0 +1,10 @@
+[Unit]
+Description=Persistently clear expired FRP firewall retirement approvals
+
+[Timer]
+OnBootSec=5s
+OnUnitInactiveSec=5s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

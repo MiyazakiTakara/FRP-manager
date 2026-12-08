@@ -1,6 +1,7 @@
 """One-port retirement against real UFW in the isolated offline QEMU guest."""
 import json
 import socket
+import time
 import unittest
 
 from ufw_guest import UfwIntegration, fw, policy, ufw
@@ -20,6 +21,8 @@ class RetirementIntegration(UfwIntegration):
         self.assertFalse(failed, plan)
         result, failed = fw.administer("apply", plan["plan"], self.run_ufw)
         self.assertFalse(failed, result)
+        # Bring freshly generated rate-limit footers into the live lab before recording retirement.
+        ufw("reload")
         self.assertTrue(self.probe(*named))
         audit = (fw.STATE / "audit.jsonl").read_text().splitlines()
         owner = next(json.loads(line)["transaction"] for line in reversed(audit)
@@ -30,9 +33,13 @@ class RetirementIntegration(UfwIntegration):
         fw.POLICY.write_text(json.dumps(source))
         witness = {"tunnel": "firewall-test", "protocol": "tcp", "port": 20099,
                    "baseline_version": 10, "baseline_sha256": "f" * 64}
-        fw.RETIRE_POLICY.write_text(json.dumps(dict(witness, version=1, apply_enabled=True, owner=owner, ipv6=True)))
+        now = int(time.time())
+        fw.RETIRE_POLICY.write_text(json.dumps(dict(witness, version=2, apply_enabled=True, owner=owner,
+                                                   ipv6=True, approval=owner[-32:], issued_at=now-5,
+                                                   expires_at=now+120)))
         fw.RETIRE_POLICY.chmod(0o600)
-        receipt = dict(witness, delete_version=11, delete_sha256="e" * 64)
+        receipt = dict(witness, delete_version=11, delete_sha256="e" * 64,
+                       deleted_at=now, verified_at=now)
         draft, failed = fw.administer("retire-dry-run", None, self.run_ufw, receipt)
         self.assertFalse(failed, draft)
         self.assertFalse(draft["ready"])
@@ -61,6 +68,9 @@ class RetirementIntegration(UfwIntegration):
         self.assertEqual(self.snapshot(), owned)
         self.assertFalse((fw.STATE / "pending.json").exists())
         # Exercise the real approved path after verified rollback so the next test starts clean.
+        receipt["verified_at"] = int(time.time())
+        draft, failed = fw.administer("retire-dry-run", None, self.run_ufw, receipt)
+        self.assertFalse(failed, draft)
         result, failed = fw.administer("retire-apply", draft["plan"], self.run_ufw, receipt)
         self.assertFalse(failed, result)
         self.assertEqual(self.snapshot(), initial)
