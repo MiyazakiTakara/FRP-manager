@@ -1,5 +1,7 @@
 # OVH FRPS firewall policy and operator runbook
 
+For the observation-only release, follow the [read-only LXC and OVH rollout](frps-firewall-read-only.md).
+
 ## Current tunnel operations
 
 FRP Manager on the LXC queues create, edit, delete and history restore through

@@ -12,7 +12,8 @@ import subprocess
 import threading
 import unittest
 
-MODULE = Path(__file__).resolve().parents[2] / "scripts/frps-firewall.py"
+ROOT = Path(__file__).resolve().parents[2]
+MODULE = ROOT / "scripts/frps-firewall.py"
 spec = importlib.util.spec_from_file_location("frp_firewall", MODULE)
 fw = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fw)
