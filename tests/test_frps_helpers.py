@@ -1,5 +1,8 @@
 """Remote helper must never expose token or credentials."""
 import importlib.util
+import json
+import subprocess
+from unittest.mock import patch
 from pathlib import Path
 import unittest
 ROOT=Path(__file__).resolve().parents[1]
@@ -17,6 +20,31 @@ class RemoteExportTests(unittest.TestCase):
             "transport":{"tls":{"force":True}},"allowPorts":[{"single":8050}]},0o100600)
         self.assertTrue(any(x["name"]=="FRPS enforced TLS" and x["result"]=="passed" for x in checks))
         self.assertNotIn("super-secret-value",str(checks))
+
+    def test_security_exporter_uses_fixed_read_only_firewall_command(self):
+        sec = script("frps-security-check.py")
+        expected = {"available": True, "scope": "ufw_user_rules",
+                    "ports": [{"protocol": "tcp", "port": 20001, "state": "missing"}]}
+        with patch.object(sec.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 0, stdout=json.dumps(expected))) as run:
+            self.assertEqual(sec.firewall_status(), expected)
+        self.assertEqual(run.call_args.args[0], [sec.FIREWALL, "--status"])
+        with patch.object(sec.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertEqual(sec.firewall_status(), {"available": False, "ports": []})
+
+    def test_firewall_states_validate_protocol_and_handle_legacy_helper(self):
+        import app
+        port = {"protocol": "tcp", "port": 25565, "state": "missing"}
+        report = {"firewall": {"available": True, "scope": "ufw_user_rules", "ports": [port]}}
+        with patch.object(app, "get_frps_security", return_value=report):
+            self.assertEqual(app.get_firewall_states(), {("tcp", 25565): "missing"})
+        with patch.object(app, "get_frps_security", return_value={"checks": []}):
+            self.assertEqual(app.get_firewall_states(), {})
+        report["firewall"]["ports"].append({**port, "state": "rule_present"})
+        with patch.object(app, "get_frps_security", return_value=report):
+            self.assertEqual(app.get_firewall_states(), {})
+        with patch.object(app, "get_frps_security", side_effect=subprocess.TimeoutExpired("ssh", 12)):
+            self.assertEqual(app.get_firewall_states(), {})
 
     def test_frps_071_typed_api_payload(self):
         mod=script("frps-metrics.py")

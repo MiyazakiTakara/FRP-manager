@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """OVH read-only FRPS hardening checks without releasing secrets."""
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import sys
 import tomllib
 
 CONFIG=Path("/etc/frp/frps.toml")
+FIREWALL="/usr/local/sbin/frp-manager-firewall"
 
 def assess(config,mode):
     checks=[]
@@ -38,7 +39,25 @@ def assess(config,mode):
     add("Root-owned configuration",mode&0o077==0,"No group/other permission" if mode&0o077==0 else "Config permissions are broader than root-only")
     return checks
 
+def firewall_status():
+    # The SSH account reaches only this fixed read-only mode of the local helper.
+    try:
+        result = subprocess.run([FIREWALL, "--status"], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=7, check=False)
+        if result.returncode or len(result.stdout) > 4096:
+            raise ValueError("Invalid firewall status")
+        data = json.loads(result.stdout)
+        if data.get("available") is not True or not isinstance(data.get("ports"), list):
+            raise ValueError("Invalid firewall status")
+        return data
+    except (OSError, ValueError, AttributeError, subprocess.TimeoutExpired):
+        return {"available": False, "ports": []}
+
+
 def main():
+    if len(sys.argv) != 1:
+        raise SystemExit("Arguments are unsupported")
+
     try:
         with CONFIG.open("rb") as stream:
             config=tomllib.load(stream)
@@ -48,8 +67,9 @@ def main():
         checks.append({"name":"FRPS service","result":"passed" if active else "warning",
                        "detail":"Service running" if active else "Service not confirmed running"})
         result={"available":True,"scope":"FRPS server configuration and service only","checks":checks}
-    except (OSError,ValueError,TypeError):
+    except (OSError,ValueError,TypeError,subprocess.TimeoutExpired):
         result={"available":False,"checks":[],"reason":"FRPS security config unavailable"}
+    result["firewall"] = firewall_status()
     json.dump(result,sys.stdout,separators=(",",":"))
     print()
 

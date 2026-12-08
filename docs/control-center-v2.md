@@ -94,16 +94,18 @@ On **OVH FRPS**, only after review, install the exporter and scope the sudo
 privilege to the one script:
 ```sh
 sudo install -o root -g root -m 0755 scripts/frps-metrics.py /usr/local/sbin/frp-manager-metrics
-echo 'frpmanager ALL=(root) NOPASSWD: /usr/local/sbin/frp-manager-metrics' | sudo tee /etc/sudoers.d/frp-manager-metrics >/dev/null
+echo 'frpmanager ALL=(root) NOPASSWD: /usr/local/sbin/frp-manager-metrics ""' | sudo tee /etc/sudoers.d/frp-manager-metrics >/dev/null
 sudo chmod 0440 /etc/sudoers.d/frp-manager-metrics
 sudo visudo -cf /etc/sudoers.d/frp-manager-metrics
 # Optional FRPS hardening checks (separate narrow helper)
 sudo install -o root -g root -m 0755 scripts/frps-security-check.py /usr/local/sbin/frp-manager-security-check
-echo 'frpmanager ALL=(root) NOPASSWD: /usr/local/sbin/frp-manager-security-check' | sudo tee /etc/sudoers.d/frp-manager-security-check >/dev/null
+echo 'frpmanager ALL=(root) NOPASSWD: /usr/local/sbin/frp-manager-security-check ""' | sudo tee /etc/sudoers.d/frp-manager-security-check >/dev/null
 sudo chmod 0440 /etc/sudoers.d/frp-manager-security-check
 sudo visudo -cf /etc/sudoers.d/frp-manager-security-check
 ```
-This is a **separate** OVH action, not included in app auto-update.
+This is a **separate** OVH action, not included in app auto-update. See the
+[OVH firewall runbook](frps-firewall.md) for the optional local helper and
+the separate approval procedure for firewall writes.
 The helper reads `/etc/frp/frps.toml`, authenticates to the FRPS *localhost*
 dashboard, and emits bounded counters only. Do not expose the FRPS dashboard to
 the public network. If no server dashboard is configured, the Traffic tab

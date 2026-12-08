@@ -171,6 +171,8 @@ def get_ovh():
 
 def get_frps_security():
     """Read sanitized OVH FRPS hardening checks using pinned SSH."""
+    if not OVH_HOST:
+        raise RuntimeError("FRPS host not configured")
     output=command(
         "ssh","-i",SSH_KEY,"-o","IdentitiesOnly=yes",
         "-o","BatchMode=yes","-o","StrictHostKeyChecking=yes",
@@ -184,6 +186,28 @@ def get_frps_security():
     if not isinstance(data,dict) or not isinstance(data.get("checks"),list):
         raise ValueError("Invalid OVH security report")
     return data
+
+
+def get_firewall_states():
+    """Index the bounded UFW report independently of FRPC registration."""
+    try:
+        report = get_frps_security().get("firewall")
+        if (type(report) is not dict or report.get("available") is not True
+                or report.get("scope") != "ufw_user_rules"
+                or type(report.get("ports")) is not list or len(report["ports"]) > 32):
+            return {}
+        states = {}
+        for row in report["ports"]:
+            if type(row) is not dict:
+                return {}
+            protocol, port, state = row.get("protocol"), row.get("port"), row.get("state")
+            if (protocol not in ("tcp", "udp") or type(port) is not int or not 1 <= port <= 65535
+                    or state not in ("rule_present", "missing", "conflict") or (protocol, port) in states):
+                return {}
+            states[(protocol, port)] = state
+        return states
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
+        return {}
 
 
 def get_frps_metrics():

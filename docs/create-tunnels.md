@@ -162,3 +162,6 @@ in sync after future FRPS configuration changes.
 
 A successful `frpc verify` checks only TOML semantics, not whether FRPS
 will accept a requested public port.
+
+See [OVH firewall policy and operator runbook](frps-firewall.md) for the read-only
+panel status and the administrator's separate local firewall procedure.
