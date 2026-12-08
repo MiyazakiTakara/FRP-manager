@@ -1,0 +1,16 @@
+[Unit]
+Description=Reconcile the firewall for configured FRP tunnels
+Wants=network-online.target
+After=network-online.target frpc.service
+ConditionPathExists=/etc/frp-manager/firewall-coordinator.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/frp-manager-firewall-reconcile coordinate
+TimeoutStartSec=58
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

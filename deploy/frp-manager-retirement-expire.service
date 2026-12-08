@@ -1,0 +1,12 @@
+[Unit]
+Description=Disarm an expired FRP firewall retirement approval
+After=time-set.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/frp-manager-firewall --retire-expire
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/etc/frp-manager /var/lib/frp-manager-firewall
