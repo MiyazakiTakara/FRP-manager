@@ -46,6 +46,10 @@ directory is root-owned, mode `0700`.
 
 ## Manual cleanup after the pilot
 
+For the separately authorized automatic closure trial, use the
+[one-port retirement procedure](frps-firewall-retirement.md). Its failure
+path stops for review instead of substituting a manual deletion.
+
 Keep `apply_enabled:false` and `write_ports:[]`. During an approved window,
 retire only the test allowance by taking the exact generated comment from
 the audited `add_intent` event, matching it to both UFW rows, then running the

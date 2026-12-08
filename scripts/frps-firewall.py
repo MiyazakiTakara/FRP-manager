@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 POLICY = Path("/etc/frp-manager/frps-firewall.json")
+RETIRE_POLICY = Path("/etc/frp-manager/frps-firewall-retire.json")
 FRPS = Path("/etc/frp/frps.toml")
 UFW_DEFAULTS = Path("/etc/default/ufw")
 STATE = Path("/var/lib/frp-manager-firewall")
@@ -428,7 +429,153 @@ def open_state_file(name):
     return stream
 
 
-def administer(mode, approved, run):
+def valid_digest(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def retirement_policy():
+    value = json.loads(read_root_file(RETIRE_POLICY, 4096, private=True), object_pairs_hook=unique_object)
+    fields = {"version", "apply_enabled", "ipv6", "tunnel", "protocol", "port", "owner",
+              "baseline_version", "baseline_sha256"}
+    if (type(value) is not dict or set(value) != fields
+            or type(value["version"]) is not int or value["version"] != 1
+            or type(value["apply_enabled"]) is not bool or type(value["ipv6"]) is not bool
+            or type(value["tunnel"]) is not str
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value["tunnel"]) is None
+            or value["protocol"] not in ("tcp", "udp") or not port_number(value["port"])
+            or type(value["owner"]) is not str
+            or re.fullmatch(TAG + r"[a-f0-9]{32}", value["owner"]) is None
+            or type(value["baseline_version"]) is not int or value["baseline_version"] < 1
+            or not valid_digest(value["baseline_sha256"])):
+        raise Refused("Invalid retirement policy")
+    return value
+
+
+def validate_receipt(policy, receipt):
+    expected = {key: policy[key] for key in ("tunnel", "protocol", "port", "baseline_version", "baseline_sha256")}
+    if (type(receipt) is not dict or set(receipt) != set(expected) | {"delete_version", "delete_sha256"}
+            or any(receipt[key] != value or type(receipt[key]) is not type(value)
+                   for key, value in expected.items())
+            or type(receipt["delete_version"]) is not int
+            or receipt["delete_version"] != policy["baseline_version"] + 1
+            or not valid_digest(receipt["delete_sha256"])
+            or receipt["delete_sha256"] == policy["baseline_sha256"]):
+        raise Refused("Deletion receipt differs from the approved FRPC change")
+
+
+def validate_rule_owner(owner, endpoint):
+    comment = rule_comment(owner, endpoint)
+    port = port_spec(endpoint)
+    rows = (json.loads(line) for line in read_root_file(STATE / "audit.jsonl", 2**20, private=True).splitlines())
+    evidence = []
+    for row in rows:
+        if row.get("owner") == owner and row.get("event") == "retired":
+            raise Refused("This managed transaction was already retired")
+        if row.get("transaction") != owner:
+            continue
+        event = row.get("event")
+        if row.get("mode") != "apply":
+            raise Refused("Ownership audit is inconsistent")
+        if event == "add_intent" and row.get("port") == port and row.get("comment") == comment:
+            evidence.append("intent")
+        elif event == "add_verified" and row.get("port") == port:
+            evidence.append("verified")
+        elif event == "applied" and row.get("ports") == [port]:
+            evidence.append("applied")
+        elif event not in ("started", "preflight"):
+            raise Refused("Ownership audit is inconsistent")
+    if evidence != ["intent", "verified", "applied"]:
+        raise Refused("No completed single-port ownership transaction")
+
+
+def retire(run, mode, approved, receipt, transaction, audit, pending):
+    policy = retirement_policy()
+    endpoint = policy["protocol"], policy["port"]
+    owner, ipv6 = policy["owner"], policy["ipv6"]
+    port, comment = port_spec(endpoint), rule_comment(owner, endpoint)
+    observed = load_policy()
+    if (observed.apply_enabled or observed.ipv6 != ipv6 or endpoint not in observed.ports
+            or observed.write_ports):
+        raise Refused("Addition policy must remain read-only during retirement")
+    constraints = frps_constraints(read_root_file(FRPS, 65536))
+    if endpoint in constraints[1]:
+        raise Refused("Refusing to retire a reserved FRPS listener")
+    validate_rule_owner(owner, endpoint)
+    snapshot = lambda: firewall_snapshot(run, ipv6)
+    original = snapshot()
+    owned = matching_rules(original, [endpoint], owner)
+    if len(owned) != (2 if ipv6 else 1) or firewall_state(original, endpoint, ipv6) != "rule_present":
+        raise Refused("Both exact managed families must be present without overlapping rules")
+    remaining = [row for i, row in enumerate(original) if i not in owned]
+    # The pilot uses append-only inbound rules. Require a layout that can be restored by appending.
+    family = lambda rule: "ipv6" if "(v6)" in rule.destination or "(v6)" in rule.source else "ipv4"
+    if (any(rule.direction != "IN" or rule.source not in ("Anywhere", "Anywhere (v6)")
+            for rule in original)
+            or any(any(family(later) == family(original[i]) for later in original[i + 1:])
+                   for i in owned)):
+        raise Refused("Managed rules are not last in their families; safe rollback cannot be guaranteed")
+    pid, listeners = listener_states(run, [endpoint])
+    args = ("delete", "allow", "in", port, "comment", comment)
+    run(UFW, "--dry-run", *args)
+    if receipt is not None:
+        validate_receipt(policy, receipt)
+    ready = receipt is not None and listeners[endpoint] == "absent"
+    digest = hashlib.sha256(json.dumps(
+        [policy, observed, receipt, original, constraints, pid], separators=(",", ":"), sort_keys=True
+    ).encode()).hexdigest() if ready else None
+    outcome = {"ready": ready, "apply_enabled": policy["apply_enabled"], "plan": digest,
+               "retire": port, "owner": owner, "listener": listeners[endpoint]}
+    audit("retirement_preflight", plan=digest, port=port, owner=owner, ready=ready)
+    if mode == "retire-dry-run":
+        return outcome, False
+    if not ready or not policy["apply_enabled"] or approved != digest:
+        raise Refused("Retirement gate closed, listener still present, or approved plan is stale")
+
+    def confirm():
+        if (retirement_policy() != policy or load_policy() != observed
+                or frps_constraints(read_root_file(FRPS, 65536)) != constraints
+                or listener_states(run, [endpoint]) != (pid, {endpoint: "absent"})):
+            raise Refused("Retirement policy, FRPS configuration, or listener changed")
+
+    confirm()
+    if snapshot() != original:
+        raise Refused("UFW changed before retirement")
+    with pending.open("x") as handle:
+        durable_write(handle, json.dumps({"transaction": transaction, "plan": digest,
+                                          "operation": "retire", "owner": owner, "port": port}))
+    fsync_state()
+    try:
+        audit("retirement_delete_intent", port=port, owner=owner, comment=comment,
+              receipt=receipt, plan=digest)
+        run(UFW, *args)
+        if snapshot() != remaining:
+            raise Refused("UFW did not remove exactly the managed entries")
+        confirm()
+        audit("retired", port=port, owner=owner, plan=digest)
+    except (ValueError, OSError, KeyboardInterrupt) as error:
+        try:
+            current, _ = checked_snapshot(snapshot, remaining, [endpoint], owner)
+            if current != original:
+                audit("retirement_restore_intent", port=port, owner=owner, comment=comment)
+                if snapshot() != current:
+                    raise Refused("UFW changed before restoration")
+                # The same exact comment preserves an existing family after a partial deletion.
+                run(UFW, "allow", "in", port, "comment", comment)
+                if snapshot() != original:
+                    raise Refused("Restoration did not match the baseline")
+            audit("retirement_rolled_back", port=port, owner=owner)
+            pending.unlink()
+            fsync_state()
+        except (ValueError, OSError, KeyboardInterrupt) as rollback_error:
+            audit("retirement_rollback_failed", port=port, owner=owner)
+            raise Refused("Retirement rollback incomplete; manual review required") from rollback_error
+        raise Refused("Retirement failed and managed entries were restored") from error
+    pending.unlink()
+    fsync_state()
+    return dict(outcome, retired=True), False
+
+
+def administer(mode, approved, run, receipt=None):
     trusted_directory(STATE)
     pending = STATE / "pending.json"
     with open_state_file("sync.lock") as lock, open_state_file("audit.jsonl") as journal:
@@ -448,6 +595,8 @@ def administer(mode, approved, run):
             audit("started")
             if pending.exists() or pending.is_symlink():
                 raise Refused("A previous transaction requires manual review")
+            if mode.startswith("retire-"):
+                return retire(run, mode, approved, receipt, transaction, audit, pending)
             policy = load_policy()
             snapshot = lambda: firewall_snapshot(run, policy.ipv6)
             rules = snapshot()
@@ -494,9 +643,12 @@ def main():
     mode.add_argument("--status", action="store_true")
     mode.add_argument("--dry-run", action="store_true")
     mode.add_argument("--apply", metavar="PLAN_SHA256")
+    mode.add_argument("--retire-dry-run", action="store_true")
+    mode.add_argument("--retire-apply", metavar="PLAN_SHA256")
     args = parser.parse_args()
-    if args.apply is not None and not re.fullmatch(r"[a-f0-9]{64}", args.apply):
-        parser.error("--apply requires the SHA-256 from an approved dry-run")
+    approved = args.retire_apply if args.retire_apply is not None else args.apply
+    if approved is not None and not valid_digest(approved):
+        parser.error("Apply requires the SHA-256 from an approved dry-run")
     if os.geteuid() != 0:
         parser.error("Must run as root")
     os.umask(0o077)
@@ -504,8 +656,17 @@ def main():
         if args.status:
             policy = load_policy()
             data, failed = report(policy, firewall_snapshot(execute, policy.ipv6)), False
+        elif args.retire_dry_run or args.retire_apply is not None:
+            raw = b"" if sys.stdin.isatty() else sys.stdin.buffer.read(4097)
+            if len(raw) > 4096:
+                raise Refused("Deletion receipt exceeds size limit")
+            receipt = json.loads(raw, object_pairs_hook=unique_object) if raw.strip() else None
+            if raw.strip() and type(receipt) is not dict:
+                raise Refused("Invalid deletion receipt")
+            operation = "retire-dry-run" if args.retire_dry_run else "retire-apply"
+            data, failed = administer(operation, approved, execute, receipt)
         else:
-            data, failed = administer("dry-run" if args.dry_run else "apply", args.apply, execute)
+            data, failed = administer("dry-run" if args.dry_run else "apply", approved, execute)
     except (OSError, ValueError) as exc:
         data = {"available": False, "ports": [],
                 "reason": str(exc) if isinstance(exc, Refused) else "Firewall policy or state unavailable"}
