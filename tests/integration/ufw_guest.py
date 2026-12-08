@@ -172,6 +172,23 @@ with socket.socket(socket.AF_INET, socket.SOCK_STREAM if p == 'tcp' else socket.
         self.assertFalse(self.probe("tcp", 24003))
         self.assertFalse(self.probe("udp", 24004))
 
+    def test_scoped_tcp_apply_leaves_observed_missing_port_closed(self):
+        target = ("tcp", 24003)
+        policy([MINECRAFT, DOWNLOADS, target])
+        scoped = json.loads(fw.POLICY.read_text())
+        scoped.update(version=2, write_ports=[{"protocol": target[0], "port": target[1]}])
+        fw.POLICY.write_text(json.dumps(scoped))
+        preview, failed = fw.administer("dry-run", None, self.run_ufw)
+        self.assertFalse(failed, preview)
+        self.assertEqual(preview["write_scope"], ["24003/tcp"])
+        self.assertEqual(preview["add"], ["24003/tcp"])
+        applied, failed = fw.administer("apply", preview["plan"], self.run_ufw)
+        self.assertFalse(failed, applied)
+        self.assertEqual({p["port"]: p["state"] for p in applied["firewall"]["ports"]},
+                         {20001: "missing", 24003: "rule_present", 25565: "rule_present"})
+        self.assertFalse(self.probe(*DOWNLOADS))
+        self.assertTrue(self.probe(*target))
+
     def test_tcp_udp_idempotence_and_manual_preservation(self):
         policy([MINECRAFT, DOWNLOADS, UDP], enabled=False)
         baseline = self.snapshot()

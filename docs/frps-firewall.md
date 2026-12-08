@@ -1,6 +1,7 @@
 # OVH FRPS firewall policy and operator runbook
 
-For the observation-only release, follow the [read-only LXC and OVH rollout](frps-firewall-read-only.md).
+For the observation-only release, follow the [read-only LXC and OVH rollout](frps-firewall-read-only.md). For a single-port write trial, follow the
+[scoped pilot procedure](frps-firewall-pilot.md).
 
 ## Current tunnel operations
 

@@ -76,15 +76,18 @@ def port_number(value):
     return type(value) is int and 1 <= value <= 65535
 
 
-def parse_policy(raw):
-    policy = json.loads(raw, object_pairs_hook=unique_object)
-    if (type(policy) is not dict or set(policy) != {"version", "apply_enabled", "ipv6", "ports"}
-            or type(policy["version"]) is not int or policy["version"] != 1
-            or type(policy["apply_enabled"]) is not bool or type(policy["ipv6"]) is not bool
-            or type(policy["ports"]) is not list or len(policy["ports"]) > 32):
-        raise Refused("Invalid firewall policy schema")
+class Policy(NamedTuple):
+    apply_enabled: bool
+    ipv6: bool
+    ports: list
+    write_ports: list
+
+
+def parse_endpoints(entries):
+    if type(entries) is not list or len(entries) > 32:
+        raise Refused("Invalid firewall policy endpoint list")
     endpoints = set()
-    for entry in policy["ports"]:
+    for entry in entries:
         if (type(entry) is not dict or set(entry) != {"protocol", "port"}
                 or entry["protocol"] not in ("tcp", "udp") or not port_number(entry["port"])):
             raise Refused("Invalid TCP/UDP policy entry")
@@ -92,7 +95,26 @@ def parse_policy(raw):
         if endpoint in endpoints:
             raise Refused("Duplicate firewall policy endpoint")
         endpoints.add(endpoint)
-    return policy["apply_enabled"], policy["ipv6"], sorted(endpoints)
+    return sorted(endpoints)
+
+
+def parse_policy(raw):
+    policy = json.loads(raw, object_pairs_hook=unique_object)
+    fields = {"version", "apply_enabled", "ipv6", "ports"}
+    if (type(policy) is not dict or type(policy.get("version")) is not int
+            or policy["version"] not in (1, 2)):
+        raise Refused("Invalid firewall policy schema")
+    version = policy["version"]
+    if version == 2:
+        fields.add("write_ports")
+    if (set(policy) != fields or type(policy["apply_enabled"]) is not bool
+            or type(policy["ipv6"]) is not bool):
+        raise Refused("Invalid firewall policy schema")
+    ports = parse_endpoints(policy["ports"])
+    write_ports = ports if version == 1 else parse_endpoints(policy["write_ports"])
+    if not set(write_ports) <= set(ports):
+        raise Refused("Writable endpoints must also appear in the observation policy")
+    return Policy(policy["apply_enabled"], policy["ipv6"], ports, write_ports)
 
 
 def load_policy():
@@ -264,7 +286,7 @@ def port_spec(endpoint):
 
 
 def build_plan(run, policy, rules):
-    enabled, ipv6, endpoints = policy
+    ipv6, endpoints = policy.ipv6, policy.write_ports
     constraints = frps_constraints(read_root_file(FRPS, 65536))
     ranges, reserved = constraints
     states = {endpoint: firewall_state(rules, endpoint, ipv6) for endpoint in endpoints}
@@ -375,11 +397,10 @@ def sync(run, snapshot, original, adds, ipv6, transaction, audit, recheck, finis
 
 
 def report(policy, rules):
-    _, ipv6, endpoints = policy
     return {"available": True, "scope": "ufw_user_rules",
             "ports": [{"protocol": protocol, "port": port,
-                       "state": firewall_state(rules, (protocol, port), ipv6)}
-                      for protocol, port in endpoints]}
+                       "state": firewall_state(rules, (protocol, port), policy.ipv6)}
+                      for protocol, port in policy.ports]}
 
 
 def durable_write(handle, data):
@@ -428,17 +449,19 @@ def administer(mode, approved, run):
             if pending.exists() or pending.is_symlink():
                 raise Refused("A previous transaction requires manual review")
             policy = load_policy()
-            snapshot = lambda: firewall_snapshot(run, policy[1])
+            snapshot = lambda: firewall_snapshot(run, policy.ipv6)
             rules = snapshot()
             digest, adds, problems, constraints, pid = build_plan(run, policy, rules)
-            result = {"plan": digest, "apply_enabled": policy[0], "problems": problems,
+            result = {"plan": digest, "apply_enabled": policy.apply_enabled, "problems": problems,
+                      "write_scope": [port_spec(key) for key in policy.write_ports],
                       "add": [port_spec(key) for key in adds], "firewall": report(policy, rules)}
-            if mode == "apply" and (not policy[0] or approved != digest):
+            if mode == "apply" and (not policy.apply_enabled or approved != digest):
                 raise Refused("Apply disabled or approved plan differs from current preflight")
             if not problems:
                 for key in adds:
-                    addition(run, key, rule_comment(transaction, key), policy[1], dry_run=True)
-            audit("preflight", plan=digest, add=result["add"], problems=problems)
+                    addition(run, key, rule_comment(transaction, key), policy.ipv6, dry_run=True)
+            audit("preflight", plan=digest, write_scope=result["write_scope"],
+                  add=result["add"], problems=problems)
             if problems or mode == "dry-run" or not adds:
                 return result, bool(problems)
             def recheck(endpoints):
@@ -456,7 +479,7 @@ def administer(mode, approved, run):
                 pending.unlink()
                 fsync_state()
 
-            verified = sync(run, snapshot, rules, adds, policy[1], transaction, audit, recheck, finish)
+            verified = sync(run, snapshot, rules, adds, policy.ipv6, transaction, audit, recheck, finish)
             result["firewall"] = report(policy, verified)
             return result, False
         except (OSError, ValueError) as exc:
@@ -480,7 +503,7 @@ def main():
     try:
         if args.status:
             policy = load_policy()
-            data, failed = report(policy, firewall_snapshot(execute, policy[1])), False
+            data, failed = report(policy, firewall_snapshot(execute, policy.ipv6)), False
         else:
             data, failed = administer("dry-run" if args.dry_run else "apply", args.apply, execute)
     except (OSError, ValueError) as exc:

@@ -107,6 +107,18 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(fw.parse_policy(policy(endpoints=(TCP, ("udp", 25565))))[2],
                          [TCP, ("udp", 25565)])
 
+    def test_write_scope_requires_strict_observed_subset(self):
+        value = json.loads(policy())
+        value.update(version=2, write_ports=[{"protocol": "tcp", "port": 20099}])
+        with self.assertRaisesRegex(fw.Refused, "must also appear"):
+            fw.parse_policy(json.dumps(value))
+        value["write_ports"] = [value["ports"][0]] * 2
+        with self.assertRaisesRegex(fw.Refused, "Duplicate"):
+            fw.parse_policy(json.dumps(value))
+        del value["write_ports"]
+        with self.assertRaisesRegex(fw.Refused, "policy schema"):
+            fw.parse_policy(json.dumps(value))
+
     def test_frps_ranges_and_reserved_listeners(self):
         ranges, reserved = fw.frps_constraints(CONFIG)
         self.assertEqual(ranges, [(24000, 24100), (25565, 25565)])
@@ -190,6 +202,20 @@ class TransactionTests(unittest.TestCase):
         self.assertFalse((self.state / "pending.json").exists())
         self.assertTrue(any(event["event"] == "applied" for event in self.audit_events()))
         self.assertNotIn("synthetic-secret", str(self.audit_events()))
+
+    def test_observed_only_endpoint_cannot_be_opened_by_apply(self):
+        value = json.loads(self.policy)
+        value.update(version=2, write_ports=[{"protocol": UDP[0], "port": UDP[1]}])
+        self.policy = json.dumps(value).encode()
+        plan = self.plan()
+        self.assertEqual(plan["write_scope"], ["24002/udp"])
+        self.assertEqual(plan["add"], ["24002/udp"])
+        result, failed = fw.administer("apply", plan["plan"], self.host)
+        self.assertFalse(failed, result)
+        self.assertEqual([port["state"] for port in result["firewall"]["ports"]],
+                         ["missing", "rule_present"])
+        self.assertEqual(len(self.host.changes), 1)
+        self.assertEqual(self.host.changes[0][3], "24002/udp")
 
     def test_policy_gate_and_stale_plan(self):
         self.policy = policy(ipv6=True)
