@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodically reconcile FRP firewall rules
+
+[Timer]
+OnBootSec=15s
+OnActiveSec=1s
+OnUnitInactiveSec=20s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
